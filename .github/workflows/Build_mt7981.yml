@@ -291,7 +291,9 @@ jobs:
           cp -f /tmp/openclash-dhcp.bak /etc/config/dhcp
         fi
 
-        apk add --allow-untrusted "$DIR"/*.apk
+        # --force-broken-world 用于解掉 ip-tiny 与 ip-full 的冲突（OpenClash 依赖 ip-full），
+        # --force-overwrite 避免 dnsmasq 相关文件冲突导致安装中止
+        apk add --allow-untrusted --force-broken-world --force-overwrite "$DIR"/*.apk
 
         # OpenClash 从 /etc/openclash/core/clash_meta 加载 Meta 内核
         mkdir -p /etc/openclash/core
