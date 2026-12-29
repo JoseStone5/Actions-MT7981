@@ -198,8 +198,7 @@ git -C "$tmpdir/small" sparse-checkout set mihomo
 rm -rf package/mihomo
 cp -a "$tmpdir/small/mihomo" package/mihomo
 rm -rf "$tmpdir"
-# 跳过 upx 压缩（避免压缩产物在部分内核/文件系统上出错）
-sed -i 's|upx -9 "\$BIN_PATH"|:|' package/mihomo/.prepare.sh
+# 保留 mihomo 的 upx 压缩（约 59MB -> 19MB），为 overlay 省出空间
 remove_feed_duplicates package/mihomo
 
 # ---------------------------------------------------------------------------
