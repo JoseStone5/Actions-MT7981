@@ -2,7 +2,14 @@
 
 [![Build mt7981](https://github.com/Ljzkirito/Actions-MT7981/actions/workflows/Build_mt7981.yml/badge.svg)](https://github.com/Ljzkirito/Actions-MT7981/actions/workflows/Build_mt7981.yml)
 
-使用 GitHub Actions 云编译 **ImmortalWrt**（MediaTek MT7981 / Filogic 820）固件。一次构建同时产出 **360 T7**（全盘 UBI / 原厂 108M 两种布局）与 **小米 WR30U**（ubootmod / mtkuboot）的固件，并自动发布到 Releases。
+使用 GitHub Actions 云编译 **ImmortalWrt**（MediaTek MT7981 / Filogic 820）固件。一次构建同时产出 **360 T7**（全盘 UBI / 原厂 108M 两种布局）的固件，并自动发布到 Releases。
+
+> **本分支定制说明**
+>
+> - 仅编译 **360 T7**（`qihoo_360t7` 与 `qihoo_360t7-ubi` 两种布局），不再编译 WR30U。
+> - 第三方代理插件仅 **OpenClash**（`luci-app-openclash` + `mihomo` 内核及其依赖），不再提供 helloworld / passwall / nikki 等插件集。
+> - OpenClash 及其依赖**不写入固件 ROM**：`configs/openclash.config` 里全部写成 `=m`（OpenWrt 对包只编译 apk、不安装进镜像），编译完成后工作流把生成的 apk 打包为 `openclash-apks.tar.gz` 随 Release 发布。刷机后执行包内 `install-openclash.sh` 安装到 overlay（`rootfs_data`）分区。
+> - 仍保留仓库原有的基础特性（SmartDNS-lite、Argon 主题等）；下面 README 中关于 WR30U、附加插件集 `ADDITIONAL_PACKAGES` 与 helloworld/passwall/nikki 的说明已不适用。
 
 - 源码：[chasey-dev/immortalwrt-mt798x-rebase](https://github.com/chasey-dev/immortalwrt-mt798x-rebase)，分支 `25.12`。
 - 基于 ImmortalWrt 25.12 + MTK SDK（Linux 6.12 内核、MTK 闭源 Wi-Fi 驱动），**不是** OpenWrt 主线，请勿与官方 ImmortalWrt/OpenWrt 固件混用。

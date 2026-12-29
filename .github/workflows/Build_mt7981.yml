@@ -14,19 +14,6 @@ name: Build mt7981
 on:
   workflow_dispatch:
     inputs:
-      ADDITIONAL_PACKAGES:
-        description: '附加插件集'
-        default: 'none'
-        options:
-          - 'none'
-          - 'helloworld'
-          - 'passwall'
-          - 'passwall2'
-          - 'nikki'
-          - 'honk-kenzok8'
-          - 'daede-kenzok8'
-          - 'all-small'
-        type: choice
       LanIP:
         description: 'LAN 地址（CIDR，例如 192.168.6.1/24；非法输入回退为下面的默认值）'
         default: '192.168.6.1/24'
@@ -216,8 +203,6 @@ jobs:
 
     # feeds install 之后：仓库根有 files/ 就覆盖进源码树，然后跑 diy-part2.sh
     - name: Load custom configuration (diy-part2.sh)
-      env:
-        ADDITIONAL_PACKAGES: ${{ github.event.inputs.ADDITIONAL_PACKAGES }}
       run: |
         [ -e files ] && mv files ImmortalWrt/files
         chmod +x $GITHUB_WORKSPACE/scripts/diy-part2.sh
@@ -260,6 +245,69 @@ jobs:
         echo "DEVICE_NAME=_mt7981" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
+    # OpenClash 及其依赖在 .config 里全部写成 =m：OpenWrt 的 =m 只编译包、不装进固件镜像。
+    # 固件本体仍不含 OpenClash，这里把编译生成的相关 apk 收集起来随 Release 发布，
+    # 刷机后由 install-openclash.sh 安装到 overlay/data 分区。
+    - name: Collect OpenClash packages
+      id: openclash
+      if: steps.compile.outputs.status == 'success' && !cancelled()
+      run: |
+        set -euo pipefail
+        cd ImmortalWrt
+
+        OUT="$GITHUB_WORKSPACE/openclash-apks"
+        rm -rf "$OUT" && mkdir -p "$OUT"
+
+        # 按 .config 中 =m 的包名收集 apk（文件名形如 <pkg>-<version>.apk，带 ABI 后缀也兼容）
+        for name in $(sed -n 's/^CONFIG_PACKAGE_\(.*\)=m$/\1/p' .config | sort -u); do
+          found=0
+          while IFS= read -r f; do
+            cp -f "$f" "$OUT/"
+            found=1
+          done < <(find bin -name "${name}[-0-9]*.apk" | sort)
+          if [ "$found" -eq 0 ]; then
+            echo "::warning title=openclash::未找到 $name 的 apk（可能已随固件安装，或上游依赖变化）"
+          fi
+        done
+
+        count=$(find "$OUT" -name '*.apk' | wc -l)
+        echo "OpenClash packages ($count):"
+        ls -1 "$OUT"
+        [ "$count" -gt 0 ] || { echo "错误：没有收集到任何 OpenClash apk" >&2; exit 1; }
+
+        cat > "$OUT/install-openclash.sh" <<'SCRIPT'
+        #!/bin/sh
+        set -e
+        DIR="$(cd "$(dirname "$0")" && pwd)"
+
+        # 固件自带的是基础版 dnsmasq；OpenClash 需要带 nftset 支持的 dnsmasq-full。
+        # 先备份 dhcp 配置再卸载基础版，避免 apk 文件冲突，装完 dnsmasq-full 后恢复。
+        if [ -f /etc/config/dhcp ]; then
+          cp -f /etc/config/dhcp /tmp/openclash-dhcp.bak
+        fi
+        apk del dnsmasq 2>/dev/null || true
+        if [ -f /tmp/openclash-dhcp.bak ]; then
+          mkdir -p /etc/config
+          cp -f /tmp/openclash-dhcp.bak /etc/config/dhcp
+        fi
+
+        apk add --allow-untrusted "$DIR"/*.apk
+
+        # OpenClash 从 /etc/openclash/core/clash_meta 加载 Meta 内核
+        mkdir -p /etc/openclash/core
+        if [ -f /usr/libexec/mihomo-core ]; then
+          ln -sf /usr/libexec/mihomo-core /etc/openclash/core/clash_meta
+          chmod 4755 /etc/openclash/core/clash_meta || true
+        fi
+        SCRIPT
+        chmod +x "$OUT/install-openclash.sh"
+        cp "$GITHUB_WORKSPACE/configs/openclash.config" "$OUT/openclash.config"
+
+        tar -czf "$GITHUB_WORKSPACE/openclash-apks.tar.gz" -C "$GITHUB_WORKSPACE" openclash-apks
+
+        echo "OPENCLASH_APKS=$OUT" >> $GITHUB_ENV
+        echo "status=success" >> $GITHUB_OUTPUT
+
     - name: Check space usage
       if: (!cancelled())
       run: df -hT
@@ -287,6 +335,13 @@ jobs:
         name: ImmortalWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
 
+    - name: Upload OpenClash packages
+      uses: actions/upload-artifact@v7
+      if: steps.openclash.outputs.status == 'success' && !cancelled()
+      with:
+        name: ImmortalWrt_openclash${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: ${{ env.OPENCLASH_APKS }}
+
     - name: Generate release tag
       id: tag
       if: env.UPLOAD_RELEASE == 'true' && steps.compile.outputs.status == 'success' && !cancelled()
@@ -309,7 +364,7 @@ jobs:
         fi
 
         cat > release.txt <<EOF
-        ## ImmortalWrt mt7981 360t7 & wr30u Release $(date +"%Y.%m.%d-%H:%M")
+        ## ImmortalWrt mt7981 360t7 Release $(date +"%Y.%m.%d-%H:%M")
 
         ### 构建信息
         - 源码仓库: $REPO_URL
@@ -319,26 +374,21 @@ jobs:
         - 内核版本: $KERNEL_VERSION
         - 管理地址: ${{ github.event.inputs.LanIP }}
         - 编译缓存: ${{ github.event.inputs.Cache }}
-        - 附加插件集: ${{ github.event.inputs.ADDITIONAL_PACKAGES }}
         - MEMORY_SHRINK_AGGRESS: ${{ github.event.inputs.MEMORY_SHRINK_AGGRESS }}
         - MEMORY_512M: ${{ github.event.inputs.MEMORY_512M }}
         - ZRAM_SWAP: ${{ github.event.inputs.ZRAM_SWAP }}
         - IPTV_PACKAGES: ${{ github.event.inputs.IPTV_PACKAGES }}
         - MTKEQOS: ${{ github.event.inputs.MTKEQOS }}
 
-        ### wr30u-mtkuboot.bin 适配的 BL2 + U-Boot
-        - stock/custom partition layout, enable MTK-NMBM：
-          1. https://github.com/hanwckf/bl-mt798x
-          2. https://github.com/Yuzhii0718/bl-mt798x-dhcpd
-             - Variant：default
-             - Version：2025 or SP2
+        ### OpenClash（不写入 ROM，安装到 overlay/data 分区）
+        - 固件本身不含 OpenClash，第三方插件仅此一项：luci-app-openclash + mihomo 内核（Meta）及其依赖
+        - OpenClash 相关包在 .config 中均为 =m（只编译 apk，不安装进固件镜像），打包为 openclash-apks.tar.gz
+        - 安装步骤（SSH 登录 360T7 后执行）：
+          1. 上传并解压：\`tar -xzf openclash-apks.tar.gz -C /tmp\`
+          2. 执行安装脚本：\`sh /tmp/openclash-apks/install-openclash.sh\`
+          3. 脚本会卸载基础版 dnsmasq 并安装 dnsmasq-full，把 mihomo 链接到 /etc/openclash/core/clash_meta
+        - 首次安装完成后刷新 LuCI 页面即可进入「服务 → OpenClash」
 
-        ### wr30u-ubootmod.itb 适配的 BL2 + U-Boot
-        - ubootmod layout firmware, disabled MTK-NMBM：
-          https://github.com/Yuzhii0718/bl-mt798x-dhcpd
-             - Variant：ubootmod
-             - Version：2025 or SP2
-        
         ### qihoo_360t7（原厂 108M 布局）
         - 分区：spi-nand0 = 1024k(bl2) + 512k(u-boot-env) + 2M(Factory) + 2M(fip) + ubi@0x580000(108M) + 尾部 config/factory/log
         - UBI 内为 fit 卷（内核 + squashfs 打成 FIT，root=/dev/fit0），与 21.02 的 kernel/rootfs 经典 UBI 不通用，不能直接 sysupgrade
@@ -365,6 +415,7 @@ jobs:
         files: |
           ${{ env.FIRMWARE }}/*sysupgrade*
           ${{ env.FIRMWARE }}/*initramfs*
+          openclash-apks.tar.gz
           ImmortalWrt/build.config
 
     - name: Remove old Releases and Workflows

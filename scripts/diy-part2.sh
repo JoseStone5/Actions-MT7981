@@ -13,21 +13,15 @@
 # ImmortalWrt/，再执行本脚本。执行时机在 feeds update/install 之后，所以
 #   - feeds/ 下的包可以直接删、可以覆盖（下一步 make 只会按配置编译）
 #   - package/ 是本地的包目录，会递归被扫描，克隆进来的目录不用再 feeds install
-# 做的事：换掉几个上游包 → 按 ADDITIONAL_PACKAGES 克隆附加插件集 →
-# 把对应的配置片段追加到 configs/<CONFIG_FILE> 尾部。
+# 做的事：换掉几个上游包 → 取 OpenClash 内核 mihomo 的包定义 →
+# 把 toolchain.config / openclash.config 配置片段追加到 configs/<CONFIG_FILE> 尾部。
+# OpenClash 本体使用 feeds/luci 自带的 luci-app-openclash，不在这里克隆；
+# openclash.config 里全部是 =m，只编译 apk、不装进固件镜像。
 #
 
 # ---------------------------------------------------------------------------
 # 上游仓库地址（换镜像或换分支改这里）
 # ---------------------------------------------------------------------------
-SSRP_REPO="https://github.com/fw876/helloworld"
-PW1_REPO="https://github.com/Openwrt-Passwall/openwrt-passwall"
-PW2_REPO="https://github.com/Openwrt-Passwall/openwrt-passwall2"
-PWP_REPO="https://github.com/Openwrt-Passwall/openwrt-passwall-packages"
-MosDNS_REPO="https://github.com/sbwml/luci-app-mosdns"
-NIKKI_REPO="https://github.com/nikkinikki-org/OpenWrt-nikki"
-KHONK_REPO="https://github.com/kenzok8/openwrt-honk"
-KDAE_REPO="https://github.com/kenzok8/openwrt-daede"
 SMALL_REPO="https://github.com/kenzok8/small"
 
 # ---------------------------------------------------------------------------
@@ -192,16 +186,30 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 附加插件集（工作流输入 ADDITIONAL_PACKAGES）
+# OpenClash 内核（mihomo）
 # ---------------------------------------------------------------------------
-# 每个仓库克隆到 package/ 下自己的目录（构建会递归扫描 package/）。feeds 里
-# 安装过的同名包会被删掉，保证本地这份是唯一的一份。
-ADDITIONAL_PACKAGES="${ADDITIONAL_PACKAGES:-none}"
+# OpenClash 本体直接使用 feeds/luci 自带的 luci-app-openclash（feeds install -a
+# 已安装）。这里只取内核 mihomo 的包定义（kenzok8/small），编译成 apk 后由
+# install-openclash.sh 链接到 /etc/openclash/core/clash_meta。
+# 与 OpenClash 一样，内核及其依赖都不写入固件 ROM。
+tmpdir=$(mktemp -d)
+git clone --depth=1 --filter=blob:none --sparse -b master "$SMALL_REPO" "$tmpdir/small"
+git -C "$tmpdir/small" sparse-checkout set mihomo
+rm -rf package/mihomo
+cp -a "$tmpdir/small/mihomo" package/mihomo
+rm -rf "$tmpdir"
+# 跳过 upx 压缩（避免压缩产物在部分内核/文件系统上出错）
+sed -i 's|upx -9 "\$BIN_PATH"|:|' package/mihomo/.prepare.sh
+remove_feed_duplicates package/mihomo
+
+# ---------------------------------------------------------------------------
+# 配置片段
+# ---------------------------------------------------------------------------
 # toolchain.config 放的是构建时才有的绝对路径（宿主 Go 的 GOROOT、LLVM/Clang 前缀），
-# 由工作流的 Install LLVM toolchain / Configure golang-bootstrap 两步提前写进这个
-# 片段。它跟档位无关、所有档位都要带：丢了 golang 那行会退回五级自举，丢了 BPF
-# 那两行则是 dae/daed 编译 eBPF 时找不到 clang。排在第一位，片段内容顺序不影响取值。
-ADDITIONAL_CONFIGS=(toolchain.config)
+# 由工作流的 Install LLVM toolchain / Configure golang-bootstrap 两步提前写进这个片段。
+# openclash.config 把 OpenClash 及其依赖全部写成 =m：OpenWrt 只编译成 apk，不装进
+# 固件镜像，刷机后再安装到 overlay/data 分区。
+ADDITIONAL_CONFIGS=(toolchain.config openclash.config)
 
 # 本脚本的工作目录是 ImmortalWrt/（工作流先 cd 进去再调用），但 CONFIG_FILE
 # 是 Actions-MT7981 仓库根目录下 configs/ 里的文件名。这里一次性解析成绝对
@@ -210,78 +218,8 @@ WORKSPACE="${GITHUB_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 CONFIG_PATH="$WORKSPACE/configs/$CONFIG_FILE"
 [ -f "$CONFIG_PATH" ] || { echo "错误：找不到配置文件 $CONFIG_PATH" >&2; exit 1; }
 
-case "$ADDITIONAL_PACKAGES" in
-  helloworld)
-    ADDITIONAL_CONFIGS+=(helloworld.config)
-    git clone --depth=1 -b dev "$SSRP_REPO" package/helloworld
-	# 需要 Go/Rust 交叉编译的核心换成 small 仓库的预编译版，省掉 CI 上的编译时间
-	# （small 仓库没有 kcptun，保留 feeds/packages 自带的 kcptun）
-	replace_from_repo "$SMALL_REPO" package/helloworld v2ray-geodata shadowsocks-rust shadow-tls tuic-client naiveproxy
-	remove_upx_calls package/helloworld/mihomo package/helloworld/xray-core
-	git clone --depth=1 -b v5 "$MosDNS_REPO" package/mosdns
-	rm -rf package/helloworld/mosdns
-	remove_feed_duplicates package/mosdns
-	remove_feed_duplicates package/helloworld
-    ;;
-  passwall)
-    ADDITIONAL_CONFIGS+=(passwall.config)
-    git clone --depth=1 "$PW1_REPO" package/passwall-luci
-    git clone --depth=1 "$PWP_REPO" package/passwall-packages
-    # 上游包目录里也带一份 smartdns，与 package/smartdns-custom 重名，删掉
-    rm -rf package/passwall-packages/smartdns && echo "Removed passwall-packages/smartdns"
-    # 两个面板在 feeds 里也各有一份同名包，先删掉，只保留刚克隆进来的
-    rm -rf feeds/luci/applications/{luci-app-passwall,luci-app-passwall2}
-    replace_from_repo "$SMALL_REPO" package/passwall-packages shadowsocks-rust shadow-tls
-    remove_feed_duplicates package/passwall-packages
-    ;;
-  passwall2)
-    ADDITIONAL_CONFIGS+=(passwall2.config)
-    git clone --depth=1 "$PW2_REPO" package/passwall-luci
-    git clone --depth=1 "$PWP_REPO" package/passwall-packages
-    # 同上：去掉重名的 smartdns，并清掉 feeds 里的两个面板
-    rm -rf package/passwall-packages/smartdns && echo "Removed passwall-packages/smartdns"
-    rm -rf feeds/luci/applications/{luci-app-passwall,luci-app-passwall2}
-    replace_from_repo "$SMALL_REPO" package/passwall-packages shadowsocks-rust shadow-tls
-    remove_feed_duplicates package/passwall-packages
-    ;;
-  nikki)
-    ADDITIONAL_CONFIGS+=(nikki.config)
-    git clone --depth=1 "$NIKKI_REPO" package/nikki
-    remove_feed_duplicates package/nikki
-    ;;
-  honk-kenzok8)
-    ADDITIONAL_CONFIGS+=(honk-kenzok8.config)
-    git clone --depth=1 "$KHONK_REPO" package/honk
-    rm -rf package/honk/{ci,docs,scripts,.github}
-    replace_from_repo "$SMALL_REPO" package/honk v2ray-geodata
-    remove_feed_duplicates package/honk
-    ;;
-  daede-kenzok8)
-    ADDITIONAL_CONFIGS+=(daede-kenzok8.config)
-    git clone --depth=1 "$KDAE_REPO" package/daede
-    rm -rf package/daede/{ci,docs,scripts,.github}
-    replace_from_repo "$SMALL_REPO" package/daede v2ray-geodata
-    rm -rf feeds/luci/applications/{luci-app-dae,luci-app-daed} \
-      && echo "removed feeds/luci/applications/luci-app-dae,luci-app-daed"
-    remove_feed_duplicates package/daede
-    ;;
-  all-small)
-    ADDITIONAL_CONFIGS+=(small.config)
-    git clone --depth=1 "$SMALL_REPO" package/small
-    remove_feed_duplicates package/small
-    rm -rf feeds/luci/applications/{luci-app-dae,luci-app-daed} \
-      && echo "removed feeds/luci/applications/luci-app-dae,luci-app-daed"
-    # full 变体只保留 http2legacy,with_quic,with_utls，去掉其余可精简 tag
-    trim_sing_box_full_tags package/small
-    ;;
-  *)
-    echo "Additional packages: none"
-    ;;
-esac
-
-# 把上面 case 选中的配置片段追加到 CONFIG_PATH（已解析成绝对路径），顺序就是
-# 列出的顺序。工作流随后会把 CONFIG_FILE 移成 ImmortalWrt/.config，所以要赶在
-# 那一步之前追加。
+# 把配置片段追加到 CONFIG_PATH；工作流随后会把 CONFIG_FILE 移成
+# ImmortalWrt/.config，所以要赶在那一步之前追加。
 for cfg in "${ADDITIONAL_CONFIGS[@]}"; do
   CONFIG_FRAGMENT="$WORKSPACE/configs/$cfg"
   [ -f "$CONFIG_FRAGMENT" ] || { echo "错误：找不到配置文件 $CONFIG_FRAGMENT" >&2; exit 1; }
